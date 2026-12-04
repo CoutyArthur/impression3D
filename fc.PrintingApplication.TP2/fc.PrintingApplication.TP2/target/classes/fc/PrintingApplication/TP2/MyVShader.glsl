@@ -4,6 +4,8 @@ uniform mat4 u_mvpMatrix;
 
 in vec3 in_Position;
 
+out float v_z;
+
 // (0, 1, 0, 1, -1, 1)
 mat4 createOrtho(
 	float l, float r,
@@ -32,5 +34,6 @@ void main()
 {
 	//mat4 mvp = in_ModelViewProjectionMatrix;
 	//mat4 mvp = createOrtho(0, 600, 0, 400, -1, 1);
+	v_z = in_Position.z;
 	gl_Position = u_mvpMatrix * vec4(in_Position, 1);
 }

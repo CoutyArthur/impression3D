@@ -13,7 +13,11 @@ import static org.lwjgl.system.MemoryUtil.NULL;
 
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -21,11 +25,16 @@ import java.util.List;
 import java.util.Map;
 
 import javax.imageio.ImageIO;
+import javax.swing.text.Segment;
 
+import org.lwjgl.BufferUtils;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL14;
+import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
 
 import com.owens.oobjloader.builder.Build;
@@ -43,16 +52,6 @@ import fc.Math.Vec3f;
 
 public class Main
 {
-	//
-	// TP3 :
-	// - slicing du TP1 (sliceAtZ) puis chaînage des segments en contours fermés
-	// - remplissage GPU par la méthode de Guthe et al. :
-	//     1) chaque contour -> éventail de triangles (premier point du contour = sommet commun)
-	//     2) rasterisation dans le stencil buffer en mode incrémentation (couleur masquée)
-	//     3) un quad plein écran est dessiné là où stencil est impair
-	//     4) readback de la render target -> PNG
-	// - le rasteriseur CPU scanline du TP1 est conservé pour comparer les résultats
-	//
 
 	static final float LAYER_HEIGHT = 0.20f;  // pas vertical (mm)
 	static final float PIXEL_SIZE   = 0.05f;  // 1 pixel = 0,05 mm
@@ -60,14 +59,22 @@ public class Main
 
 	static final boolean GPU = true;          // true : remplissage GPU, false : scanline CPU (TP1)
 
+	static final int     RED_MIN        = 64;    // rouge le plus sombre (matière à >= FADE_DISTANCE du bord)
+	static final int     RED_MAX        = 255;   // rouge vif (matière au bord)
+	static final float   FADE_DISTANCE  = 0.6f;  // distance au bord (mm) à partir de laquelle le rouge vaut RED_MIN
+	static final float   DP_NONE        = 1e30f; // "pas de fragment" dans une couche
+	static final float   DP_EPS         = 1e-4f; // tolérance (mm) sur la comparaison
+
 	// Le readback OpenGL commence par la ligne du bas (origine GL en bas à gauche).
 	// Si les PNG GPU sortent à l'envers, passer à false.
 	static final boolean FLIP_READBACK = true;
 
 	// Ressources OpenGL (initialisées une fois la taille des bitmaps connue)
+
 	GLRenderTarget rt;
 	GLProgram shader;
 	GLShaderMatrixParameter matParam;
+
 
 	public static void checkGLErrorState()
 	{
@@ -83,17 +90,6 @@ public class Main
 		int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
 		System.out.println("stencil attaché : " + (type != GL11.GL_NONE)
 				+ " | FBO complet : " + (status == GL30.GL_FRAMEBUFFER_COMPLETE));
-	}
-
-	/** Segment de tranche : tous les sommets partagent la même cote Z. */
-	static class Segment
-	{
-		final Vec3f a, b;
-		Segment(float ax, float ay, float bx, float by, float z)
-		{
-			this.a = new Vec3f(ax, ay, z);
-			this.b = new Vec3f(bx, by, z);
-		}
 	}
 
 	// ------------------------------------------------------------------
@@ -141,14 +137,11 @@ public class Main
 		rt.unbind();
 	}
 
-	// ------------------------------------------------------------------
-	// Lecture OBJ + boucle sur les tranches
-	// ------------------------------------------------------------------
-
 	public void parseObjFile(String filename)
 	{
 		AABB aa = new AABB();
 		List<float[]> triangles = new ArrayList<float[]>();
+		List<float[]> peelTriangles = new ArrayList<float[]>(); // depth peeling : toutes les faces
 
 		try
 		{
@@ -171,14 +164,11 @@ public class Main
 					FaceVertex vertex2 = builder.faceVerticeList.get(face.vertices.get(i).index);
 					FaceVertex vertex3 = builder.faceVerticeList.get(face.vertices.get(i + 1).index);
 
-					// Triangles horizontaux ignorés (pas d'intersection exploitable)
-					if (!((vertex1.v.z == vertex2.v.z) && (vertex2.v.z == vertex3.v.z)))
-					{
-						triangles.add(new float[] {
-							vertex1.v.x, vertex1.v.y, vertex1.v.z,
-							vertex2.v.x, vertex2.v.y, vertex2.v.z,
-							vertex3.v.x, vertex3.v.y, vertex3.v.z });
-					}
+					// Depth peeling : les faces horizontales sont de vraies couches, on les garde
+					triangles.add(new float[] {
+						vertex1.v.x, vertex1.v.y, vertex1.v.z,
+						vertex2.v.x, vertex2.v.y, vertex2.v.z,
+						vertex3.v.x, vertex3.v.y, vertex3.v.z });
 				}
 			}
 
@@ -186,30 +176,14 @@ public class Main
 			int height = (int) Math.ceil((boxMax.y - boxMin.y) / PIXEL_SIZE);
 			int nbSlices = (int) Math.floor((boxMax.z - boxMin.z) / LAYER_HEIGHT + 1e-4f) + 1;
 
-			File outDir = new File(GPU ? "tranchesGPU" : "tranchesCPU");
+			File outDir = new File("tranchesDepthPeeling");
 			outDir.mkdirs();
 
-			if (GPU)
-				initGL(width, height);
+			initGL(width, height);
 
-			for (int k = 0; k < nbSlices; k++)
-			{
-				float zCut = boxMin.z + k * LAYER_HEIGHT;
-				List<Segment> segments = sliceAtZ(triangles, zCut);
-				File out = new File(outDir, String.format("tranche_%04d.png", k));
+			sliceDepthPeeling(triangles, boxMin, boxMax, width, height, nbSlices, outDir);
 
-				if (GPU)
-				{
-					List<List<float[]>> contours = buildContours(segments);
-					float[][][] pixels = fillSliceGPU(contours, boxMin.x, boxMin.y, width, height);
-					writePng(pixels, out);
-				}
-				else
-					rasterEdge(segments, boxMin.x, boxMax.y, width, height, out);
-			}
-
-			if (GPU)
-				rt.dispose();
+			rt.dispose();
 
 			System.out.println(nbSlices + " tranches écrites dans " + outDir.getAbsolutePath()
 					+ " (bitmaps " + width + "x" + height + ")");
@@ -226,183 +200,6 @@ public class Main
 		}
 	}
 
-	// ------------------------------------------------------------------
-	// Slicing (TP1)
-	// ------------------------------------------------------------------
-
-	static List<Segment> sliceAtZ(List<float[]> triangles, float zCut)
-	{
-		List<Segment> segments = new ArrayList<Segment>();
-
-		for (float[] t : triangles)
-		{
-			// Règle unique : un sommet est "dessus" si z >= zCut, "dessous" sinon
-			boolean a0 = t[2] >= zCut;
-			boolean a1 = t[5] >= zCut;
-			boolean a2 = t[8] >= zCut;
-
-			if (a0 == a1 && a1 == a2)
-				continue; // triangle entièrement d'un seul côté : pas d'intersection
-
-			// Exactement 2 arêtes sur 3 traversent le plan
-			float[] p = new float[4];
-			int n = 0;
-			if (a0 != a1) { intersect(t, 0, 1, zCut, p, n); n += 2; }
-			if (a1 != a2) { intersect(t, 1, 2, zCut, p, n); n += 2; }
-			if (a2 != a0) { intersect(t, 2, 0, zCut, p, n); n += 2; }
-
-			segments.add(new Segment(p[0], p[1], p[2], p[3], zCut));
-		}
-		return segments;
-	}
-
-	static void intersect(float[] t, int i, int j, float zCut, float[] out, int offset)
-	{
-		float px = t[3 * i], py = t[3 * i + 1], pz = t[3 * i + 2];
-		float qx = t[3 * j], qy = t[3 * j + 1], qz = t[3 * j + 2];
-
-		// Toujours interpoler du point le plus bas vers le plus haut
-		// (garantit que deux triangles voisins calculent exactement le même point)
-		if (pz > qz)
-		{
-			float tx = px, ty = py, tz = pz;
-			px = qx; py = qy; pz = qz;
-			qx = tx; qy = ty; qz = tz;
-		}
-
-		float s = (zCut - pz) / (qz - pz); // qz != pz garanti (côtés différents)
-		out[offset]     = px + s * (qx - px);
-		out[offset + 1] = py + s * (qy - py);
-	}
-
-	// ------------------------------------------------------------------
-	// Chaînage des segments en contours fermés
-	// ------------------------------------------------------------------
-
-	static long key(float x, float y)
-	{
-		return ((long) Float.floatToIntBits(x) << 32) | (Float.floatToIntBits(y) & 0xFFFFFFFFL);
-	}
-
-	/**
-	 * Relie les segments (non ordonnés) en polylignes fermées.
-	 * Deux triangles voisins calculent le même point d'intersection au bit près,
-	 * donc l'égalité exacte des flottants suffit pour apparier les extrémités.
-	 */
-	static List<List<float[]>> buildContours(List<Segment> segs)
-	{
-		List<List<float[]>> contours = new ArrayList<List<float[]>>();
-
-		Map<Long, List<Integer>> adj = new HashMap<Long, List<Integer>>();
-		for (int i = 0; i < segs.size(); i++)
-		{
-			Segment s = segs.get(i);
-			adj.computeIfAbsent(key(s.a.x, s.a.y), k -> new ArrayList<Integer>()).add(i);
-			adj.computeIfAbsent(key(s.b.x, s.b.y), k -> new ArrayList<Integer>()).add(i);
-		}
-
-		boolean[] used = new boolean[segs.size()];
-
-		for (int i = 0; i < segs.size(); i++)
-		{
-			if (used[i])
-				continue;
-			used[i] = true;
-
-			Segment s = segs.get(i);
-			long startKey = key(s.a.x, s.a.y);
-			List<float[]> contour = new ArrayList<float[]>();
-			contour.add(new float[] { s.a.x, s.a.y });
-
-			float cx = s.b.x, cy = s.b.y;
-			while (key(cx, cy) != startKey) // arrêt dès que le contour se referme
-			{
-				contour.add(new float[] { cx, cy });
-
-				int next = -1;
-				for (int j : adj.get(key(cx, cy)))
-				{
-					if (!used[j]) { next = j; break; }
-				}
-				if (next < 0)
-					break; // contour ouvert (maillage non étanche) : on garde ce qu'on a
-
-				used[next] = true;
-				Segment t = segs.get(next);
-				if (key(t.a.x, t.a.y) == key(cx, cy)) { cx = t.b.x; cy = t.b.y; }
-				else                                  { cx = t.a.x; cy = t.a.y; }
-			}
-
-			if (contour.size() >= 3)
-				contours.add(contour);
-		}
-		return contours;
-	}
-
-	// ------------------------------------------------------------------
-	// Remplissage GPU (Guthe et al.)
-	// ------------------------------------------------------------------
-
-	static Vec2i[] toPixels(List<float[]> contour, float boxMinX, float boxMinY)
-	{
-		Vec2i[] pts = new Vec2i[contour.size()];
-		for (int i = 0; i < pts.length; i++)
-		{
-			float[] p = contour.get(i);
-			// Repère OpenGL (y vers le haut) : 1 unité = 1 pixel
-			pts[i] = new Vec2i(Math.round((p[0] - boxMinX) / PIXEL_SIZE),
-			                   Math.round((p[1] - boxMinY) / PIXEL_SIZE));
-		}
-		return pts;
-	}
-
-	float[][][] fillSliceGPU(List<List<float[]>> contours, float boxMinX, float boxMinY,
-			int width, int height)
-	{
-		rt.bind();
-		GL11.glViewport(0, 0, width, height);
-
-		// Buffer couleur entier : on le vide avec glClearBufferiv, stencil/profondeur avec glClear
-		GL30.glClearBufferiv(GL30.GL_COLOR, 0, new int[] { 0, 0, 0, 0 });
-		GL11.glClearStencil(0);
-		GL11.glStencilMask(0xFF);
-		GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT | GL11.GL_STENCIL_BUFFER_BIT);
-
-		GL11.glDisable(GL11.GL_CULL_FACE);   // les triangles de l'éventail ont des orientations quelconques
-		GL11.glDisable(GL11.GL_DEPTH_TEST);
-		GL11.glEnable(GL11.GL_STENCIL_TEST);
-
-		shader.begin();
-		matParam.set(Matrix.createOrtho(0, width, 0, height, -1, 1));
-
-		// Passe 1 : incrémentation du stencil, sans écrire de couleur
-		GL11.glColorMask(false, false, false, false);
-		GL11.glStencilFunc(GL11.GL_ALWAYS, 0, 0xFF);
-		GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL14.GL_INCR_WRAP); // wrap : 256 est pair, la parité reste exacte
-
-		for (List<float[]> contour : contours)
-		{
-			Vec2i[] pts = toPixels(contour, boxMinX, boxMinY);
-			for (int i = 1; i <= pts.length - 2; i++)
-				new GLVec2iTriangle(new Vec2i[] { pts[0], pts[i], pts[i + 1] }).render();
-		}
-
-		// Passe 2 : quad plein écran, uniquement là où le stencil est impair (bit de poids faible = 1)
-		GL11.glColorMask(true, true, true, true);
-		GL11.glStencilFunc(GL11.GL_EQUAL, 1, 1);
-		GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL11.GL_KEEP);
-
-		new GLVec2iTriangle(new Vec2i[] { new Vec2i(0, 0), new Vec2i(width, 0), new Vec2i(width, height) }).render();
-		new GLVec2iTriangle(new Vec2i[] { new Vec2i(0, 0), new Vec2i(width, height), new Vec2i(0, height) }).render();
-
-		shader.end();
-		GL11.glDisable(GL11.GL_STENCIL_TEST);
-		rt.unbind();
-
-		return rt.readBackAsFloat();
-	}
-
-	/** Pixel de zone impaire = pixel écrit par la passe 2 (canal non nul). */
 	static void writePng(float[][][] pixels, File file)
 	{
 		int h = pixels.length;
@@ -424,78 +221,257 @@ public class Main
 		catch (Exception e) { e.printStackTrace(); }
 	}
 
-	// ------------------------------------------------------------------
-	// Rasteriseur CPU scanline (TP1), conservé pour comparer avec le GPU
-	// ------------------------------------------------------------------
+	static final String DP_VS =
+		"#version 330 core\n" +
+		"layout(location = 0) in vec3 in_Position;\n" +
+		"uniform vec2  u_origin;\n" +
+		"uniform vec2  u_extent;\n" +
+		"uniform float u_zLo;\n" +
+		"uniform float u_zRange;\n" +
+		"out float v_z;\n" +
+		"void main() {\n" +
+		"  v_z = in_Position.z;\n" +
+		"  vec2 ndc = (in_Position.xy - u_origin) / u_extent * 2.0 - 1.0;\n" +
+		"  gl_Position = vec4(ndc, (in_Position.z - u_zLo) / u_zRange * 2.0 - 1.0, 1.0);\n" +
+		"}\n";
 
-	static class Edge
+	static final String DP_FS_COUNT =
+		"#version 330 core\n" +
+		"out vec4 o_color;\n" +
+		"void main() { o_color = vec4(0.0); }\n";
+
+	static final String DP_FS_PEEL =
+		"#version 330 core\n" +
+		"in float v_z;\n" +
+		"uniform sampler2D u_prev;\n" +
+		"out vec4 o_color;\n" +
+		"void main() {\n" +
+		"  float prev = texelFetch(u_prev, ivec2(gl_FragCoord.xy), 0).r;\n" +
+		"  if (v_z <= prev) discard;\n" +
+		"  o_color = vec4(v_z, 0.0, 0.0, 0.0);\n" +
+		"}\n";
+
+	static int dpLink(String vs, String fs)
 	{
-		int yMin, yMax;     // yMax exclusif
-		float xTop, iSlope;
+		int v = GL20.glCreateShader(GL20.GL_VERTEX_SHADER);
+		GL20.glShaderSource(v, vs);
+		GL20.glCompileShader(v);
+		if (GL20.glGetShaderi(v, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE)
+			throw new IllegalStateException("Vertex shader :\n" + GL20.glGetShaderInfoLog(v));
 
-		Edge(float ax, float ay, float bx, float by)
-		{
-			if (ay > by)
-			{
-				float t = ax; ax = bx; bx = t;
-				t = ay; ay = by; by = t;
-			}
-			iSlope = (bx - ax) / (by - ay);
-			yMin = (int) Math.ceil(ay);
-			yMax = (int) Math.ceil(by);
-			xTop = ax + (yMin - ay) * iSlope;
-		}
+		int f = GL20.glCreateShader(GL20.GL_FRAGMENT_SHADER);
+		GL20.glShaderSource(f, fs);
+		GL20.glCompileShader(f);
+		if (GL20.glGetShaderi(f, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE)
+			throw new IllegalStateException("Fragment shader :\n" + GL20.glGetShaderInfoLog(f));
+
+		int p = GL20.glCreateProgram();
+		GL20.glAttachShader(p, v);
+		GL20.glAttachShader(p, f);
+		GL20.glLinkProgram(p);
+		if (GL20.glGetProgrami(p, GL20.GL_LINK_STATUS) == GL11.GL_FALSE)
+			throw new IllegalStateException("Link :\n" + GL20.glGetProgramInfoLog(p));
+		return p;
 	}
 
-	public void rasterEdge(List<Segment> segs, float boxMinX, float boxMaxY,
-			int width, int height, File file)
+	static int redFromDistance(float dist)
 	{
-		BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
-
-		List<Edge> all = new ArrayList<Edge>();
-		for (Segment s : segs)
-		{
-			float ax = (s.a.x - boxMinX) / PIXEL_SIZE, ay = (boxMaxY - s.a.y) / PIXEL_SIZE;
-			float bx = (s.b.x - boxMinX) / PIXEL_SIZE, by = (boxMaxY - s.b.y) / PIXEL_SIZE;
-			if (ay == by)
-				continue;
-			Edge e = new Edge(ax, ay, bx, by);
-			if (e.yMin < e.yMax)
-				all.add(e);
-		}
-		all.sort(Comparator.comparingInt(e -> e.yMin));
-
-		List<Edge> active = new ArrayList<Edge>();
-		int next = 0;
-		for (int y = 0; y < height; y++)
-		{
-			while (next < all.size() && all.get(next).yMin <= y)
-			{
-				Edge e = all.get(next++);
-				e.xTop += (y - e.yMin) * e.iSlope;
-				active.add(e);
-			}
-			for (Iterator<Edge> it = active.iterator(); it.hasNext();)
-				if (it.next().yMax <= y)
-					it.remove();
-
-			active.sort(Comparator.comparingDouble(e -> e.xTop));
-			for (int i = 0; i + 1 < active.size(); i += 2)
-				scanLine(image, Math.round(active.get(i).xTop), Math.round(active.get(i + 1).xTop), y);
-
-			for (Edge e : active)
-				e.xTop += e.iSlope;
-		}
-
-		try { ImageIO.write(image, "png", file); }
-		catch (Exception e) { e.printStackTrace(); }
+		float t = Math.min(Math.max(dist / FADE_DISTANCE, 0f), 1f);
+		return Math.round(RED_MAX - (RED_MAX - RED_MIN) * t);
 	}
 
-	static void scanLine(BufferedImage image, int x1, int x2, int y)
+
+	void sliceDepthPeeling(List<float[]> tris, Vec3f boxMin, Vec3f boxMax,
+			int width, int height, int nbSlices, File outDir) throws java.io.IOException
 	{
-		int xMin = Math.max(Math.min(x1, x2), 0);
-		int xMax = Math.min(Math.max(x1, x2), image.getWidth() - 1);
-		for (int x = xMin; x <= xMax; x++)
-			image.setRGB(x, y, 0xFFFFFF);
+		int nPix = width * height;
+
+		// --- Géométrie  ---
+		FloatBuffer data = BufferUtils.createFloatBuffer(tris.size() * 9);
+		for (float[] t : tris)
+			data.put(t);
+		data.flip();
+		int nbVertices = tris.size() * 3;
+
+		int vao = GL30.glGenVertexArrays();
+		GL30.glBindVertexArray(vao);
+		int vbo = GL15.glGenBuffers();
+		GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
+		GL15.glBufferData(GL15.GL_ARRAY_BUFFER, data, GL15.GL_STATIC_DRAW);
+		GL20.glEnableVertexAttribArray(0);
+		GL20.glVertexAttribPointer(0, 3, GL11.GL_FLOAT, false, 0, 0L);
+
+		// --- Programmes + projection orthographique sur la boîte englobante ---
+		int progCount = dpLink(DP_VS, DP_FS_COUNT);
+		int progPeel  = dpLink(DP_VS, DP_FS_PEEL);
+		float zLo    = boxMin.z - 1f;                  // 1 mm de garde pour éviter tout clipping en Z
+		float zRange = (boxMax.z - boxMin.z) + 2f;
+		for (int prog : new int[] { progCount, progPeel })
+		{
+			GL20.glUseProgram(prog);
+			GL20.glUniform2f(GL20.glGetUniformLocation(prog, "u_origin"), boxMin.x, boxMin.y);
+			GL20.glUniform2f(GL20.glGetUniformLocation(prog, "u_extent"), width * PIXEL_SIZE, height * PIXEL_SIZE);
+			GL20.glUniform1f(GL20.glGetUniformLocation(prog, "u_zLo"), zLo);
+			GL20.glUniform1f(GL20.glGetUniformLocation(prog, "u_zRange"), zRange);
+		}
+		GL20.glUseProgram(progPeel);
+		GL20.glUniform1i(GL20.glGetUniformLocation(progPeel, "u_prev"), 0);
+
+		// --- Render targets : 2 textures R32F (ping-pong) + depth/stencil partagé ---
+		int[] fbo = new int[2];
+		int[] tex = new int[2];
+		int depthStencil = GL30.glGenRenderbuffers();
+		GL30.glBindRenderbuffer(GL30.GL_RENDERBUFFER, depthStencil);
+		GL30.glRenderbufferStorage(GL30.GL_RENDERBUFFER, GL30.GL_DEPTH24_STENCIL8, width, height);
+
+		for (int i = 0; i < 2; i++)
+		{
+			tex[i] = GL11.glGenTextures();
+			GL11.glBindTexture(GL11.GL_TEXTURE_2D, tex[i]);
+			GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL30.GL_R32F, width, height, 0, GL11.GL_RED, GL11.GL_FLOAT, 0L);
+			GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+			GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+
+			fbo[i] = GL30.glGenFramebuffers();
+			GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fbo[i]);
+			GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, tex[i], 0);
+			GL30.glFramebufferRenderbuffer(GL30.GL_FRAMEBUFFER, GL30.GL_DEPTH_STENCIL_ATTACHMENT,
+					GL30.GL_RENDERBUFFER, depthStencil);
+			if (GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER) != GL30.GL_FRAMEBUFFER_COMPLETE)
+				throw new IllegalStateException("Framebuffer " + i + " incomplet");
+		}
+
+		GL11.glViewport(0, 0, width, height);
+		GL11.glDisable(GL11.GL_CULL_FACE);
+		GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
+
+		// --- Comptage des couches au stencil ---
+		GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fbo[0]);
+		GL20.glUseProgram(progCount);
+		GL11.glColorMask(true, true, true, true);
+		GL11.glDepthMask(true);
+		GL11.glStencilMask(0xFF);
+		GL11.glClearStencil(0);
+		GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT | GL11.GL_STENCIL_BUFFER_BIT);
+
+		GL11.glDisable(GL11.GL_DEPTH_TEST);
+		GL11.glColorMask(false, false, false, false);
+		GL11.glEnable(GL11.GL_STENCIL_TEST);
+		GL11.glStencilFunc(GL11.GL_ALWAYS, 0, 0xFF);
+		GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL14.GL_INCR_WRAP);
+		GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, nbVertices);
+		GL11.glDisable(GL11.GL_STENCIL_TEST);
+		GL11.glColorMask(true, true, true, true);
+
+		ByteBuffer stencil = BufferUtils.createByteBuffer(nPix);
+		GL11.glReadPixels(0, 0, width, height, GL11.GL_STENCIL_INDEX, GL11.GL_UNSIGNED_BYTE, stencil);
+		int maxLayers = 0;
+		for (int i = 0; i < nPix; i++)
+			maxLayers = Math.max(maxLayers, stencil.get(i) & 0xFF);
+		System.out.println("Depth peeling : " + maxLayers + " couches au maximum par pixel (stencil)");
+
+		// --- Epluchage ---
+		List<float[]> layers = new ArrayList<float[]>();
+		FloatBuffer buf = BufferUtils.createFloatBuffer(nPix);
+
+		GL20.glUseProgram(progPeel);
+		GL11.glEnable(GL11.GL_DEPTH_TEST);
+		GL11.glDepthFunc(GL11.GL_LESS);
+
+		// "couche -1" à -infini : la couche 0 accepte tous les fragments
+		GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fbo[1]);
+		GL30.glClearBufferfv(GL30.GL_COLOR, 0, new float[] { -DP_NONE, -DP_NONE, -DP_NONE, -DP_NONE });
+
+		for (int i = 0; i < maxLayers; i++)
+		{
+			int cur = i % 2, prev = 1 - cur;
+
+			GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fbo[cur]);
+			GL30.glClearBufferfv(GL30.GL_COLOR, 0, new float[] { DP_NONE, DP_NONE, DP_NONE, DP_NONE });
+			GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT);
+
+			GL13.glActiveTexture(GL13.GL_TEXTURE0);
+			GL11.glBindTexture(GL11.GL_TEXTURE_2D, tex[prev]);
+			GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, nbVertices);
+
+			float[] layer = new float[nPix];
+			buf.clear();
+			GL11.glReadPixels(0, 0, width, height, GL11.GL_RED, GL11.GL_FLOAT, buf);
+			buf.get(layer);
+
+			boolean empty = true;
+			for (int p = 0; p < nPix && empty; p++)
+				empty = layer[p] >= DP_NONE;
+			if (empty)
+				break;
+			layers.add(layer);
+		}
+
+		// --- Libération GL ---
+		GL11.glDisable(GL11.GL_DEPTH_TEST);
+		GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
+		GL30.glDeleteFramebuffers(fbo);
+		GL11.glDeleteTextures(tex);
+		GL30.glDeleteRenderbuffers(depthStencil);
+		GL20.glDeleteProgram(progCount);
+		GL20.glDeleteProgram(progPeel);
+		GL15.glDeleteBuffers(vbo);
+		GL30.glDeleteVertexArrays(vao);
+
+		if (layers.isEmpty())
+			throw new IllegalStateException("Aucun fragment rasterisé : vérifier le modèle et la boîte englobante");
+
+		// --- Pixels contenant de la matière (couche 0 présente) ---
+		float[] first = layers.get(0);
+		int nActive = 0;
+		for (int i = 0; i < nPix; i++)
+			if (first[i] < DP_NONE)
+				nActive++;
+
+		int[] active = new int[nActive];   // indice dans la lecture GL (ligne 0 = bas)
+		int[] outIdx = new int[nActive];   // indice dans le PNG (ligne 0 = haut)
+		for (int i = 0, n = 0; i < nPix; i++)
+		{
+			if (first[i] < DP_NONE)
+			{
+				active[n] = i;
+				outIdx[n] = (height - 1 - i / width) * width + (i % width);
+				n++;
+			}
+		}
+
+		// --- Une bitmap par tranche ---
+		int nLayers = layers.size();
+		int[] rgb = new int[nPix];
+		BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+
+		for (int k = 0; k < nbSlices; k++)
+		{
+			float zCut = boxMin.z + k * LAYER_HEIGHT;
+			Arrays.fill(rgb, 0); // noir = pas de matière
+
+			for (int a = 0; a < nActive; a++)
+			{
+				int idx = active[a];
+				for (int j = 0; 2 * j + 1 < nLayers; j++)
+				{
+					float z0 = layers.get(2 * j)[idx];
+					if (z0 > zCut + DP_EPS)
+						break;                     // couches triées : aucune paire suivante ne contient zCut
+					float z1 = layers.get(2 * j + 1)[idx];
+					if (z1 >= DP_NONE)
+						break;                     // couche impaire (maillage non étanche) : ignorée
+					if (zCut <= z1 + DP_EPS)
+					{
+						float dist = Math.min(zCut - z0, z1 - zCut); // distance au bord Z le plus proche
+						rgb[outIdx[a]] = redFromDistance(dist) << 16;
+						break;
+					}
+				}
+			}
+
+			img.setRGB(0, 0, width, height, rgb, 0, width);
+			ImageIO.write(img, "png", new File(outDir, String.format("tranche%03d.png", k)));
+		}
 	}
 }
