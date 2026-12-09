@@ -1,12 +1,13 @@
-in float v_z; 
+uniform sampler2D u_prevLayer;
 
-uniform sampler2D u_prev;
+out vec4 out_FragColor;
 
-out vec4 o_color;
+void main()
+{
+	float prevDepth = texelFetch(u_prevLayer, ivec2(gl_FragCoord.xy), 0).r;
 
-void main() { 
-    float prev = texelFetch(u_prev, ivec2(gl_FragCoord.xy), 0).r; 
-    if (v_z <= prev) 
-        discard; 
-    o_color = vec4(v_z, 0.0, 0.0, 0.0); 
-};
+	if (gl_FragCoord.z <= prevDepth)
+		discard;
+
+	out_FragColor = vec4(gl_FragCoord.z, 0.0, 0.0, 0.0);
+}
