@@ -12,7 +12,11 @@ import static org.lwjgl.opengl.GL20.glBindAttribLocation;
 import static org.lwjgl.system.MemoryUtil.NULL;
 
 import java.awt.image.BufferedImage;
+import java.awt.BasicStroke;
+import java.awt.Color;
+import java.awt.Graphics2D;
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Array;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
@@ -43,6 +47,13 @@ import com.owens.oobjloader.builder.Face;
 import com.owens.oobjloader.builder.FaceVertex;
 import com.owens.oobjloader.parser.Parse;
 
+import de.lighti.clipper.Clipper.EndType;
+import de.lighti.clipper.Clipper.JoinType;
+import de.lighti.clipper.ClipperOffset;
+import de.lighti.clipper.Path;
+import de.lighti.clipper.Paths;
+import de.lighti.clipper.Point.LongPoint;
+
 import fc.GLObjects.GLProgram;
 import fc.GLObjects.GLRenderTarget;
 import fc.GLObjects.GLShaderMatrixParameter;
@@ -58,7 +69,7 @@ public class Main
 	static final float PIXEL_SIZE   = 0.05f;  // 1 pixel = 0,05 mm
 	static final float MARGIN_XY    = 10f;    // 1 cm de chaque côté en X et Y (mm)
 
-	static final boolean GPU = true;          // true : remplissage GPU, false : scanline CPU (TP1)
+	static final float NOZZLE_DIAMETER = 0.4f; // diamètre de la buse = largeur du filament (mm)
 
 	static final int     RED_MIN        = 64;    // rouge le plus sombre (matière à >= FADE_DISTANCE du bord)
 	static final int     RED_MAX        = 255;   // rouge vif (matière au bord)
@@ -70,7 +81,15 @@ public class Main
 	// Si les PNG GPU sortent à l'envers, passer à false.
 	static final boolean FLIP_READBACK = true;
 
+	static final float INFILL_DENSITY = 0.20f;   // densité de matière du remplissage interne (20 %)
+	static final int   WALL_SHELLS    = 2;       // coques de paroi autour du remplissage (périmètre + 2 coques, comme le schéma du cours)
+	static final Color PATH_COLOR     = Color.GREEN;
+	static final Color WALL_COLOR     = Color.BLUE;
+
+	static final boolean DEBUG_IMAGES = false;
+
 	int[][][] tabPixel;
+	int[][] contourIndex;
 
 	static class stepPath
 	{
@@ -125,15 +144,14 @@ public class Main
 		glfwMakeContextCurrent(window);
 		GL.createCapabilities();
 
-		//new Main().parseObjFile("3d_models/CuteOcto.obj");
+		Main m = new Main();
+
+		m.parseObjFile("3d_models/CuteOcto.obj");
 
 		GLFW.glfwDestroyWindow(window);
 		GLFW.glfwTerminate();
-		BufferedImage img;
-		try {img = ImageIO.read(new File("tranchesDepthPeeling/tranche017.png"));
-			new Main().contouring(img);
-		}
-		catch (Exception e) { e.printStackTrace(); }
+
+		m.generateInfillImage("tranchesDepthPeeling", "tranchesInfill");
 		
 	}
 
@@ -163,7 +181,6 @@ public class Main
 					FaceVertex vertex2 = builder.faceVerticeList.get(face.vertices.get(i).index);
 					FaceVertex vertex3 = builder.faceVerticeList.get(face.vertices.get(i + 1).index);
 
-					// Depth peeling : les faces horizontales sont de vraies couches, on les garde
 					triangles.add(new float[] {
 						vertex1.v.x, vertex1.v.y, vertex1.v.z,
 						vertex2.v.x, vertex2.v.y, vertex2.v.z,
@@ -195,7 +212,7 @@ public class Main
 		}
 	}
 
-	static void writePng(float[][][] pixels, File file)
+	void writePng(float[][][] pixels, File file)
 	{
 		int h = pixels.length;
 		int w = pixels[0].length;
@@ -223,10 +240,11 @@ public class Main
 	}
 
 
-	void sliceDepthPeeling(List<float[]> tris, Vec3f boxMin, Vec3f boxMax,
+	List<BufferedImage> sliceDepthPeeling(List<float[]> tris, Vec3f boxMin, Vec3f boxMax,
 			int width, int height, int nbSlices, File outDir) throws java.io.IOException
 	{
 		int nPix = width * height;
+		List<BufferedImage> sliceBitmaps = new ArrayList<>();
 
 		// --- Géométrie  ---
 		FloatBuffer data = BufferUtils.createFloatBuffer(tris.size() * 9);
@@ -424,8 +442,10 @@ public class Main
 			}
 
 			img.setRGB(0, 0, width, height, rgb, 0, width);
+			sliceBitmaps.add(img);
 			ImageIO.write(img, "png", new File(outDir, String.format("tranche%03d.png", k)));
 		}
+		return sliceBitmaps;
 	}
 
 	boolean isBlack(int rgb) 
@@ -466,16 +486,18 @@ public class Main
 			}
 		}
 		boolean contourFind = true;
+		int scanFrom = 0;
 		while(contourFind)
 		{
 			contourFind = false;
 			int xBegin = 0;
 			int yBegin = 0;
-			for(int i = 0; i<contourPixel.size(); i++)
+			for(int i = scanFrom; i<contourPixel.size(); i++)
 			{
 				int[] current = contourPixel.get(i);
 				if(current[2] == 1)
 					continue;
+				scanFrom = i;
 				xBegin = current[0];
 				yBegin = current[1];
 				contourPixel.get(i)[2] = 1;
@@ -515,35 +537,39 @@ public class Main
 		}
 		
 		triContours(segmentsContoursAll);
-
-
-		BufferedImage imgContour = new BufferedImage(bitMap.getWidth(), bitMap.getHeight(), BufferedImage.TYPE_INT_RGB);
-		for(int j=0; j<contours.size(); j++)
-		{
-			ArrayList<stepPath> contour = contours.get(j);
-			for(int i=0; i<contour.size(); i++)
-			{
-				int x = contour.get(i).x;
-				int y = contour.get(i).y;
-				imgContour.setRGB(x, y, 255 );
-			}
-		}
-		try { ImageIO.write(imgContour, "png", new File("resultContour.png")); }
-		catch (Exception e) { e.printStackTrace(); }
-
-		BufferedImage imgSmooth= new BufferedImage(bitMap.getWidth(), bitMap.getHeight(), BufferedImage.TYPE_INT_RGB);
-		for(int i=0;  i<segmentsContoursAll.size(); i++)
-		{
-			for(int j=0; j<segmentsContoursAll.get(i).size(); j++)
-			{
-				DDATabPixel(segmentsContoursAll.get(i).get(j), imgSmooth, i);
-			}
-		}
-		try { ImageIO.write(imgSmooth, "png", new File("resultSmooth.png")); }
-		catch (Exception e) { e.printStackTrace(); }
-
-
 		orientationContours(segmentsContoursAll);
+
+
+		if (DEBUG_IMAGES)
+		{
+			BufferedImage imgContour = new BufferedImage(bitMap.getWidth(), bitMap.getHeight(), BufferedImage.TYPE_INT_RGB);
+			for(int j=0; j<contours.size(); j++)
+			{
+				ArrayList<stepPath> contour = contours.get(j);
+				for(int i=0; i<contour.size(); i++)
+				{
+					int x = contour.get(i).x;
+					int y = contour.get(i).y;
+					imgContour.setRGB(x, y, 255 );
+				}
+			}
+			try { ImageIO.write(imgContour, "png", new File("resultContour.png")); }
+			catch (Exception e) { e.printStackTrace(); }
+
+			BufferedImage imgSmooth= new BufferedImage(bitMap.getWidth(), bitMap.getHeight(), BufferedImage.TYPE_INT_RGB);
+			for(int i=0;  i<segmentsContoursAll.size(); i++)
+			{
+				for(int j=0; j<segmentsContoursAll.get(i).size(); j++)
+				{
+					DDATabPixel(segmentsContoursAll.get(i).get(j), imgSmooth, i);
+				}
+			}
+			try { ImageIO.write(imgSmooth, "png", new File("resultSmooth.png")); }
+			catch (Exception e) { e.printStackTrace(); }
+
+
+		}
+
 		ArrayList<ArrayList<int[]>> pointsContourAll = segmentsToPoints(segmentsContoursAll);
 		
 		return pointsContourAll;
@@ -858,5 +884,433 @@ public class Main
 			allContourPoints.add(currentPointContour);
 		}
 		return allContourPoints;
+	}
+
+	ArrayList<Paths> generatePerimetersAndShells(ArrayList<ArrayList<int[]>> contours, BufferedImage bitMap, int maxLevels)
+	{
+		
+		ClipperOffset offset = new ClipperOffset();
+		for (ArrayList<int[]> contour : contours)
+		{
+			Path path = new Path();
+			int[] prev = null;
+			for (int[] p : contour)
+			{
+				if (prev != null && prev[0] == p[0] && prev[1] == p[1])
+					continue;                       // pas de point consécutif en double
+				path.add(new LongPoint((long) p[0], (long) p[1]));
+				prev = p;
+			}
+
+			// premier et dernier point identiques : on retire le dernier (le polygone est fermé par Clipper)
+			if (contour.size() > 1)
+			{
+				int[] first = contour.get(0);
+				int[] last  = contour.get(contour.size() - 1);
+				if (first[0] == last[0] && first[1] == last[1] && path.size() > 1)
+					path.remove(path.size() - 1);
+			}
+
+			if (path.size() < 3)
+				continue;                           // pas un polygone
+			offset.addPath(path, JoinType.MITER, EndType.CLOSED_POLYGON);
+		}
+		// 2) Erosions successives : périmètre à 1/2 buse du contour brut, puis une coque tous les 1 diamètre de buse
+		double halfNozzle = (NOZZLE_DIAMETER / 2.0) / PIXEL_SIZE	;   // 0,2 mm = 4 pixels
+		double nozzle     = NOZZLE_DIAMETER / PIXEL_SIZE	;           // 0,4 mm = 8 pixels
+
+		// garde-fou : si les contours étaient mal orientés l'offset grossirait au lieu de diminuer
+		int maxShells = (int) Math.ceil(Math.max(bitMap.getWidth(), bitMap.getHeight()) * PIXEL_SIZE / NOZZLE_DIAMETER);
+
+		ArrayList<Paths> shells = new ArrayList<>();
+		boolean exhausted = false; 
+		int n = 1;
+		while (n <= maxShells && n <= maxLevels)
+		{
+			Paths solution = new Paths();
+			offset.execute(solution, -(halfNozzle + (n - 1) * nozzle));   // delta négatif = érosion
+
+			if (solution.size() == 0)
+			{
+				exhausted = true;
+				break;                              // plus rien à générer : critère de sortie
+			}
+			shells.add(solution);
+			n++;
+		}
+
+		if (exhausted && maxLevels == Integer.MAX_VALUE && !shells.isEmpty())
+		{
+			Paths gap = new Paths();
+			offset.execute(gap, -(shells.size() * nozzle));
+			if (gap.size() > 0)
+				shells.add(gap);
+		}
+
+		if (n > maxShells && maxLevels == Integer.MAX_VALUE)
+			System.out.println("Attention : " + maxShells + " coques atteintes, vérifier l'orientation des contours");
+
+		if(DEBUG_IMAGES)
+		{
+			// 3) Tracé en bleu, sur la tranche
+			BufferedImage img = new BufferedImage(bitMap.getWidth(), bitMap.getHeight(), BufferedImage.TYPE_INT_RGB);
+			Graphics2D g = img.createGraphics();
+			g.drawImage(bitMap, 0, 0, null);
+			g.setColor(Color.BLUE);
+			for (Paths level : shells)
+			{
+				for (Path path : level)
+				{
+					for (int i = 0; i < path.size(); i++)
+					{
+						LongPoint a = path.get(i);
+						LongPoint b = path.get((i + 1) % path.size());
+						g.drawLine((int) Math.round(a.getX()),
+								(int) Math.round(a.getY()),
+								(int) Math.round(b.getX()),
+								(int) Math.round(b.getY()));
+					}
+				}
+			}
+			g.dispose();
+			try { ImageIO.write(img, "png", new File("resultPerimeters.png")); }
+			catch (Exception e) { e.printStackTrace(); }
+		}
+
+		return shells;
+	}
+
+	public ArrayList<int[]> generate(BufferedImage slice, List<BufferedImage> allSlices, int sliceIndex, String outFile)
+	{
+		int w = slice.getWidth();
+		int h = slice.getHeight();
+
+		boolean[][] external = externalMask(allSlices, sliceIndex);
+		float[][] dist = lateralDistance(slice);
+		float wallPx = (1 + WALL_SHELLS) * NOZZLE_DIAMETER / PIXEL_SIZE;
+
+		boolean[][] shellZone = new boolean[h][w];
+		boolean[][] inside    = new boolean[h][w];
+		int nbShell = 0;
+		int nbInside = 0;
+	
+		for (int y = 0; y < h; y++)
+		{
+			for (int x = 0; x < w; x++)
+			{
+				if (isBlack(slice.getRGB(x, y)))
+					continue;
+				if (external[y][x] || dist[y][x] <= wallPx)
+				{
+					shellZone[y][x] = true;
+					nbShell++;
+				}
+				else
+				{
+					inside[y][x] = true;
+					nbInside++;
+				}
+			}
+		}
+		
+		ArrayList<Paths> shells = new ArrayList<>();
+		if (nbShell > 0)
+		{				
+			shells = generatePerimetersAndShells(contouring(slice), slice, Integer.MAX_VALUE);
+		}
+
+		ArrayList<Paths> infillContour = new ArrayList<>();
+		if (nbInside > 0)
+		{
+			infillContour = generatePerimetersAndShells(contouring(slice), slice, 1);
+		}
+
+		// Elément structurant : disque dont le diamètre est celui de la buse
+		int r = Math.round(NOZZLE_DIAMETER / 2f / PIXEL_SIZE);        // 0,2 mm = 4 pixels
+		ArrayList<int[]> disk = new ArrayList<>();
+		for (int dy = -r; dy <= r; dy++)
+			for (int dx = -r; dx <= r; dx++)
+				if (dx * dx + dy * dy <= r * r)
+					disk.add(new int[] { dx, dy });
+
+		// Densité 20 % avec 2 familles de droites : chaque famille apporte 10 %,
+		// donc écart perpendiculaire = largeur de buse / 0,10 = 4 mm = 80 pixels
+		float perpSpacingPx = 2f * NOZZLE_DIAMETER / INFILL_DENSITY / PIXEL_SIZE;
+		int stepC = Math.round(perpSpacingPx * (float) Math.sqrt(2.0));       	 		// écart entre deux droites en (x - y) ou (x + y)
+		int minRun = Math.round(NOZZLE_DIAMETER / PIXEL_SIZE);       						// on ignore les tronçons plus courts qu'une buse
+
+		ArrayList<int[]> segments = new ArrayList<>();
+
+		// Droites x - y = c  (y = x - c), calées sur des multiples de stepC : même grille sur toutes les tranches
+		for (int c = Math.floorDiv(-(h - 1), stepC) * stepC; c <= w - 1; c += stepC)
+			walk(inside, disk, c, true, minRun, segments);
+
+		// Droites x + y = c  (y = c - x)
+		for (int c = 0; c <= w + h - 2; c += stepC)
+			walk(inside, disk, c, false, minRun, segments);
+
+		// Image : partie à remplir en rouge vif, parois en bleu, remplissage interne en vert
+		BufferedImage cover = new BufferedImage(w, h, BufferedImage.TYPE_BYTE_GRAY);
+		Graphics2D gc = cover.createGraphics();
+		gc.setColor(Color.WHITE);
+		gc.setStroke(new BasicStroke(NOZZLE_DIAMETER / PIXEL_SIZE + 2 * 1.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+		drawPaths(gc, shells);
+		gc.dispose();
+
+		BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++)
+				if (!isBlack(slice.getRGB(x, y)))
+					out.setRGB(x, y, 0xFF0000);
+
+		Graphics2D g = out.createGraphics();
+		g.setColor(WALL_COLOR);
+		drawPaths(g, shells);
+		drawPaths(g, infillContour);
+
+		g.setColor(Color.RED);
+		for (int y = 0; y < inside.length; y++)
+		{
+			for (int x = 0; x < inside[0].length; x++)
+			{
+				if(inside[y][x])
+					g.fillRect(x, y, 1, 1);
+			}
+		}
+		g.setColor(PATH_COLOR);
+		for (int[] s : segments)
+			g.drawLine(s[0], s[1], s[2], s[3]);
+		g.dispose();
+
+		try { ImageIO.write(out, "png", new File(outFile)); }
+		catch (Exception e) { e.printStackTrace(); }
+
+		System.out.printf("tranche %d \n", sliceIndex);
+		return segments;
+	}
+
+	void drawPaths(Graphics2D g, ArrayList<Paths> levels)
+	{
+		for (Paths level : levels)
+		{
+			for (Path path : level)
+			{
+				for (int i = 0; i < path.size(); i++)
+				{
+					LongPoint a = path.get(i);
+					LongPoint b = path.get((i + 1) % path.size());
+					g.drawLine((int) Math.round(a.getX()), (int) Math.round(a.getY()),
+							   (int) Math.round(b.getX()), (int) Math.round(b.getY()));
+				}
+			}
+		}
+	}
+	
+	static void walk(boolean[][] interior, ArrayList<int[]> disk, int c, boolean yIncreasesWithX,
+			int minRun, ArrayList<int[]> out)
+	{
+		int h = interior.length;
+		int w = interior[0].length;
+
+		int startX = 0, startY = 0, lastX = 0, lastY = 0, count = 0;
+		for (int x = 0; x < w; x++)
+		{
+			int y = yIncreasesWithX ? (x - c) : (c - x);
+			boolean ok = (y >= 0 && y < h) && fits(interior, disk, x, y);
+
+			if (ok)
+			{
+				if (count == 0)
+				{
+					startX = x;
+					startY = y;
+				}
+				lastX = x;
+				lastY = y;
+				count++;
+			}
+
+			if (!ok || x == w - 1)
+			{
+				if (count >= minRun)
+					out.add(new int[] { startX, startY, lastX, lastY });
+				count = 0;
+			}
+		}
+	}
+
+	/** Vrai si le disque centré en (x,y) tient entièrement dans la zone interne. */
+	static boolean fits(boolean[][] m, ArrayList<int[]> disk, int x, int y)
+	{
+		int h = m.length;
+		int w = m[0].length;
+		if (!m[y][x])
+			return false;
+		for (int[] d : disk)
+		{
+			int px = x + d[0];
+			int py = y + d[1];
+			if (px < 0 || py < 0 || px >= w || py >= h || !m[py][px])
+				return false;
+		}
+		return true;
+	}
+
+	boolean[][] externalMask(List<BufferedImage> slices, int currentIndex)
+	{
+		if (slices == null || slices.isEmpty())
+			throw new IllegalArgumentException("La liste des tranches est vide");
+		if (currentIndex < 0 || currentIndex >= slices.size())
+			throw new IllegalArgumentException("Indice de tranche invalide : " + currentIndex);
+
+		int w = slices.get(currentIndex).getWidth();
+		int h = slices.get(currentIndex).getHeight();
+		boolean[][] external = new boolean[h][w];
+
+		for (int y = 0; y < h; y++)
+		{
+			for (int x = 0; x < w; x++)
+			{
+				if (isBlack(slices.get(currentIndex).getRGB(x, y)))
+					continue;
+
+				int distanceUp = 0;
+				boolean missingUp = false;
+				for (int k = currentIndex + 1; k < slices.size(); k++)
+				{
+					distanceUp++;
+					if (isBlack(slices.get(k).getRGB(x, y)))
+					{
+						missingUp = true;
+						break;
+					}
+				}
+				if (!missingUp)
+					distanceUp++; // absence juste après la dernière tranche
+
+				int distanceDown = 0;
+				boolean missingDown = false;
+				for (int k = currentIndex - 1; k >= 0; k--)
+				{
+					distanceDown++;
+					if (isBlack(slices.get(k).getRGB(x, y)))
+					{
+						missingDown = true;
+						break;
+					}
+				}
+				if (!missingDown)
+					distanceDown++; // absence juste avant la première tranche
+
+				external[y][x] = Math.min(distanceUp, distanceDown) <= 2;
+			}
+		}
+		return external;
+	}
+
+	/** Distance (en pixels) de chaque pixel de matière au pixel noir ou au bord d'image le plus proche (chanfrein 2 passes). */
+	float[][] lateralDistance(BufferedImage slice)
+	{
+		int w = slice.getWidth();
+		int h = slice.getHeight();
+		final float INF = 1e9f;
+		final float SQ2 = (float) Math.sqrt(2.0);
+
+		float[][] d = new float[h][w];
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++)
+				d[y][x] = isBlack(slice.getRGB(x, y)) ? 0f : INF;
+
+		for (int y = 0; y < h; y++)
+		{
+			for (int x = 0; x < w; x++)
+			{
+				if (d[y][x] == 0f)
+					continue;
+				float v = d[y][x];
+				v = Math.min(v, get(d, x - 1, y, w, h) + 1f);
+				v = Math.min(v, get(d, x, y - 1, w, h) + 1f);
+				v = Math.min(v, get(d, x - 1, y - 1, w, h) + SQ2);
+				v = Math.min(v, get(d, x + 1, y - 1, w, h) + SQ2);
+				d[y][x] = v;
+			}
+		}
+		for (int y = h - 1; y >= 0; y--)
+		{
+			for (int x = w - 1; x >= 0; x--)
+			{
+				if (d[y][x] == 0f)
+					continue;
+				float v = d[y][x];
+				v = Math.min(v, get(d, x + 1, y, w, h) + 1f);
+				v = Math.min(v, get(d, x, y + 1, w, h) + 1f);
+				v = Math.min(v, get(d, x + 1, y + 1, w, h) + SQ2);
+				v = Math.min(v, get(d, x - 1, y + 1, w, h) + SQ2);
+				d[y][x] = v;
+			}
+		}
+		return d;
+	}
+
+	/** Hors image = pas de matière (distance 0). */
+	static float get(float[][] d, int x, int y, int w, int h)
+	{
+		return (x < 0 || y < 0 || x >= w || y >= h) ? 0f : d[y][x];
+	}
+
+	public void generateInfillImage(String inDirectory, String outDirectory)
+	{
+		File dossierEntree = new File(inDirectory);
+		File dossierSortie = new File(outDirectory);
+
+		if (!dossierSortie.exists())
+		{
+			dossierSortie.mkdirs();
+		}
+
+		File[] fichiers = dossierEntree.listFiles((dir, name) -> name.toLowerCase().endsWith(".png"));
+
+		Arrays.sort(fichiers, Comparator.comparing(File::getName));
+		Main m = new Main();
+		List<BufferedImage> allSlices = new ArrayList<>();
+
+		// Charger toutes les bitmaps avant de traiter une tranche :
+		// generate() doit pouvoir consulter les voisines en Z.
+		for (File fichier : fichiers)
+		{
+			try
+			{
+				BufferedImage img = ImageIO.read(fichier);
+				if (img != null)
+					allSlices.add(img);
+			}
+			catch (IOException e)
+			{
+				System.err.println("Erreur de lecture sur " + fichier.getName() + " : " + e.getMessage());
+			}
+		}
+
+		for (int i = 0; i < fichiers.length; i++)
+		{
+			File fichier = fichiers[i];
+			if (!fichier.isFile())
+				continue;
+
+			try
+			{
+				BufferedImage img = ImageIO.read(fichier);
+				if (img == null)
+					continue;
+
+				// Ex. avec 3 chiffres : tranches000.png, tranches001.png... (ou "tranches" + i + ".png")
+				String numero = String.format("%03d", i);
+				File fichierSortie = new File(dossierSortie, "tranches" + numero + ".png");
+				m.generate(img, allSlices, i, fichierSortie.getPath());
+			} 
+			catch (IOException e)
+			{
+				System.err.println("Erreur sur " + fichier.getName() + " : " + e.getMessage());
+			}
+		}
 	}
 }
